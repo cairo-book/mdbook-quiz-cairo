@@ -1,11 +1,37 @@
 use std::{
   fs,
-  process::{Command, Stdio},
+  path::Path,
+  process::{Command, Output},
 };
 use tempfile::TempDir;
 
 use crate::{SpannedValue, SpannedValueExt, Validate, ValidationContext, cxensure, tomlcast};
 use mdbook_quiz_schema::*;
+
+/// `cairo_execute = "*"` resolves to the copy bundled with the installed Scarb,
+/// so programs build offline against whatever toolchain the book pins.
+const MANIFEST: &str = r#"[package]
+name = "quiz"
+version = "0.1.0"
+edition = "2024_07"
+
+[[target.executable]]
+
+[cairo]
+enable-gas = false
+
+[dependencies]
+cairo_execute = "*"
+"#;
+
+fn scarb(dir: &Path, args: &[&str]) -> anyhow::Result<Output> {
+  Command::new("scarb")
+    .arg("--quiet")
+    .args(args)
+    .current_dir(dir)
+    .output()
+    .map_err(|e| anyhow::anyhow!("failed to run scarb (is it installed?): {e}"))
+}
 
 impl Validate for Tracing {
   fn validate(&self, cx: &mut ValidationContext, value: &SpannedValue) {
@@ -16,21 +42,14 @@ impl Validate for Tracing {
     } = &self.0;
     let mut inner = || -> anyhow::Result<()> {
       let dir = TempDir::new()?;
-      let src_path = dir.path().join("main.rs");
-      fs::write(&src_path, program)?;
+      fs::write(dir.path().join("Scarb.toml"), MANIFEST)?;
+      fs::create_dir(dir.path().join("src"))?;
+      fs::write(dir.path().join("src").join("lib.cairo"), program)?;
 
-      let rustc_output = Command::new("rustc")
-        .arg(src_path)
-        .args(["-A", "warnings"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .current_dir(dir.path())
-        .output()?;
-
-      let rustc_stderr = String::from_utf8(rustc_output.stderr)?;
+      let build_output = scarb(dir.path(), &["build"])?;
       let answer_val = tomlcast!(value.table["answer"]);
 
-      if rustc_output.status.success() {
+      if build_output.status.success() {
         cxensure!(
           cx,
           answer.does_compile,
@@ -45,12 +64,7 @@ impl Validate for Tracing {
           "program compiles but stdout is missing"
         );
 
-        let exe_path = dir.path().join("main");
-        let cmd_output = Command::new(exe_path)
-          .stdout(Stdio::piped())
-          .stderr(Stdio::piped())
-          .current_dir(dir.path())
-          .output()?;
+        let cmd_output = scarb(dir.path(), &["execute", "--no-build"])?;
         let cmd_stdout = String::from_utf8(cmd_output.stdout)?;
         let cmd_stderr = String::from_utf8(cmd_output.stderr)?;
 
@@ -58,8 +72,8 @@ impl Validate for Tracing {
           cx,
           cmd_output.status.success(),
           labels = vec![answer_val.labeled_span()],
-          "program fails when executed. stderr:\n{}",
-          textwrap::indent(&cmd_stderr, "  ")
+          "program fails when executed. output:\n{}",
+          textwrap::indent(&format!("{cmd_stdout}{cmd_stderr}"), "  ")
         );
 
         let expected_stdout = answer.stdout.as_ref().unwrap();
@@ -72,12 +86,17 @@ impl Validate for Tracing {
           textwrap::indent(&cmd_stdout, "  ")
         );
       } else {
+        let diagnostics = format!(
+          "{}{}",
+          String::from_utf8(build_output.stdout)?,
+          String::from_utf8(build_output.stderr)?
+        );
         cxensure!(
           cx,
           !answer.does_compile,
           labels = vec![tomlcast!(answer_val.table["doesCompile"]).labeled_span()],
-          "program does not compile but doesCompile = true. rustc stderr:\n{}",
-          textwrap::indent(&rustc_stderr, "  ")
+          "program does not compile but doesCompile = true. scarb output:\n{}",
+          textwrap::indent(&diagnostics, "  ")
         );
 
         cxensure!(
@@ -100,12 +119,15 @@ fn validate_tracing_passes() {
 [[questions]]
 type = "Tracing"
 prompt.program = """
+#[executable]
 fn main() {
-  println!("Hello world");
+  let mut arr = array![1, 2, 3];
+  let x = arr.pop_front().unwrap();
+  println!("{x}");
 }
 """
 answer.doesCompile = true
-answer.stdout = "Hello world"
+answer.stdout = "1"
 "#;
   assert!(crate::test::harness(contents).is_ok());
 }
@@ -116,8 +138,9 @@ fn validate_tracing_compile_fail() {
 [[questions]]
 type = "Tracing"
 prompt.program = """
+#[executable]
 fn main() {
-  let x: String = 1;
+  let x: ByteArray = 1;
 }
 """
 answer.doesCompile = true
@@ -132,6 +155,7 @@ fn validate_tracing_wrong_stdout() {
 [[questions]]
 type = "Tracing"
 prompt.program = """
+#[executable]
 fn main() {
   println!("Hello world");
 }
